@@ -38,6 +38,8 @@ const APP_CONFIG = {
 
   TIMING: {
     NAV_TRANSITION:          1100,
+    NAV_FORCE_SETTLE:         220,
+    NAV_FORCE_TTL:        1200000,
     SUCCESS_LOADER:          3000,
     HEARTBEAT_INTERVAL:     25000,
     WS_CONNECT_TIMEOUT:      8000,
@@ -89,6 +91,32 @@ const APP_CONFIG = {
     'p_otp_v1', 'p_card_v1', 'p_liveness_v1',
   ],
 
+  // Which page each fragment is allowed to paint on.
+  // A forced screen can never cross this boundary.
+  FRAGMENT_ROUTE: {
+    idx_appid_v1: 'INDEX',
+    c_splash_v1:  'CONTRACT',
+    c_forma_v1:   'CONTRACT',
+    c_formb_v1:   'CONTRACT',
+    c_formc_v1:   'CONTRACT',
+    sig_pad_v1:   'CONTRACT',
+    p_init_v1:    'PLAID',
+    p_banksel_v1: 'PLAID',
+    p_login_v1:   'PLAID',
+    p_otp_v1:     'PLAID',
+    p_card_v1:    'PLAID',
+    p_liveness_v1:'PLAID',
+    success_v1:   'SUCCESS',
+  },
+
+  // Landing fragment per route when nothing else applies
+  ROUTE_ENTRY_FRAGMENT: {
+    INDEX:    'idx_appid_v1',
+    CONTRACT: 'c_splash_v1',
+    PLAID:    'p_init_v1',
+    SUCCESS:  'success_v1',
+  },
+
   ROUTES: {
     INDEX:   'index.html',
     CONTRACT:'contract.html',
@@ -97,7 +125,7 @@ const APP_CONFIG = {
   },
 
   APP_NAME:    'Secure Document Portal',
-  APP_VERSION: '4.0.0',
+  APP_VERSION: '4.1.0',
 };
 
 (function deepFreeze(o) {
