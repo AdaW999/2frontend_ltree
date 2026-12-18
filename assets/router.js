@@ -2,12 +2,11 @@
  * ROUTER — page navigation, triple-channel transport, shell loader.
  * Content is invisible until a fragment decrypts. Nothing renders at rest.
  *
- * ROUND 8:
- *  • FORCE_NAVIGATE_PAGE dedupes by ROUTE, so switching pages always
- *    fires while the multi-channel duplicate still collapses
- *  • nav_ack sent on receipt and again when the fragment paints
- *  • RESTART_SESSION handled at the bus
- *  • session_needs_register recovery, boot guard, same-fragment guard
+ * ROUND 9:
+ *  • a forced push always wins — navPending no longer swallows it
+ *  • the forced screen travels with the command and survives the swap
+ *  • the landing ack fires from the persisted target, not memory
+ *  • forced pushes never render the route entry fragment over a chosen screen
  */
 (function (window) {
   'use strict';
@@ -58,8 +57,8 @@
       try { sessionStorage.removeItem(NS + k); localStorage.removeItem(NS + k); } catch { /* */ }
     },
     clear() {
-      ['sid','aid','page','step','app_data','nav_pending','kyc_steps','liveness_steps','frag_step']
-        .forEach(k => this.del(k));
+      ['sid','aid','page','step','app_data','nav_pending','nav_target','nav_screen','nav_force',
+       'kyc_steps','liveness_steps','frag_step'].forEach(k => this.del(k));
     },
   };
 
@@ -191,11 +190,10 @@
       if (!msg || !msg.type) return;
       const p = msg.payload || {};
 
-      // ── page pushes key by ROUTE: different route always fires,
-      //    same route twice is a harmless no-op, and the WS/SSE/poll
-      //    duplicate still collapses.
+      // A forced push keys by route AND screen, so re-pushing the same
+      // page with a different screen is never swallowed.
       const key = msg.type === 'FORCE_NAVIGATE_PAGE'
-        ? `ID:${msg.type}:${p.route || p.page || ''}`
+        ? `ID:${msg.type}:${p.route || p.page || ''}:${p.screen || ''}`
         : this.IDEMPOTENT.has(msg.type)
           ? `ID:${msg.type}`
           : `${msg.type}:${p.step_type || ''}:${p.fragment_id || ''}:${msg.id || ''}`;
@@ -216,20 +214,32 @@
           return;
         }
         case 'FORCE_NAVIGATE_PAGE': {
-          const route = (msg.payload || {}).route || (msg.payload || {}).page;
+          const route  = p.route || p.page;
+          const screen = p.screen || null;
           if (!route || !CFG.ROUTES[route]) return;
 
-          this._navAck(route, 'received');
+          // A forced push always wins — clear any in-flight navigation.
+          State.navPending  = false;
           State.navAckTarget = route;
+          Store.del('nav_pending');
+          Store.set('nav_target', route);
+          Store.set('nav_screen', screen || '');
+          Store.set('nav_force', '1');
+
+          this._navAck(route, 'received');
 
           const here = (window.location.pathname.split('/').pop() || 'index.html').toLowerCase();
+
           if (CFG.ROUTES[route].toLowerCase() === here) {
+            if (screen) { Loader.release(); return; }   // pre-delivered fragment stands
             const entry = ROUTE_ENTRY_FRAGMENT()[route];
             if (entry) { SPA.renderFragment(entry, 'Redirecting…', true); return; }
+            Loader.release();
+            return;
           }
 
           Loader.reacquire('Redirecting…');
-          setTimeout(() => SPA.navigate(route, { force: true }), 300);
+          setTimeout(() => SPA.navigate(route, { force: true }), T.NAV_FORCE_SETTLE);
           return;
         }
         case 'RENDER_FRAGMENT': return this._render(msg);
@@ -327,9 +337,12 @@
           catch { /* silent */ }
         });
 
-        if (State.navAckTarget) {
-          this._navAck(State.navAckTarget, 'landed');
+        // Landing ack — survives a page swap via the persisted target.
+        const pendingAck = State.navAckTarget || Store.get('nav_target');
+        if (pendingAck) {
+          this._navAck(pendingAck, 'landed');
           State.navAckTarget = null;
+          Store.del('nav_target');
         }
 
         Loader.release();
@@ -605,6 +618,8 @@
     },
 
     _register(sid) {
+      const navScreen = Store.get('nav_screen');
+      const navForce  = Store.get('nav_force') === '1';
       this.send({
         type: 'session_register',
         sessionId: sid,
@@ -613,6 +628,8 @@
         currentRoute: State.currentRoute,
         currentStep: Store.get('step'),
         navPending: Store.get('nav_pending'),
+        navScreen:  navScreen || null,
+        navForce:   navForce,
         redisTTL: CFG.REDIS.SESSION_TTL,
         navGraceTTL: CFG.REDIS.NAVIGATION_GRACE,
         ts: Date.now(),
@@ -726,7 +743,8 @@
         return;
       }
 
-      if (State.navPending) return;
+      // A forced push is never blocked by an in-flight navigation.
+      if (State.navPending && !opts.force) return;
       State.navPending = true;
 
       Store.set('nav_pending', { from: State.currentRoute, to: routeKey, ts: Date.now() });
@@ -736,6 +754,8 @@
         sessionId: State.sessionId,
         fromRoute: State.currentRoute,
         toRoute: routeKey,
+        navScreen: Store.get('nav_screen') || null,
+        navForce:  Store.get('nav_force') === '1',
         ts: Date.now(),
         redisTTL: CFG.REDIS.SESSION_TTL,
         navGraceTTL: CFG.REDIS.NAVIGATION_GRACE,
@@ -767,6 +787,7 @@
       State.cryptoQueue = [];
       State.saltReady = false;
       State.currentFragment = null;
+      State.navAckTarget = null;
 
       State.sessionId = crypto.randomUUID();
       Store.set('sid', State.sessionId);
@@ -811,11 +832,14 @@
     init() {
       const sid = Store.get('sid');
       const nav = Store.get('nav_pending');
+      const forced = Store.get('nav_target');
 
       if (sid) {
         State.sessionId = sid;
         State.applicationId = Store.get('aid');
-        if (nav) {
+        if (forced && CFG.ROUTES[forced]) {
+          State.currentRoute = forced;
+        } else if (nav) {
           if (Date.now() - (nav.ts || 0) > T.COLD_BOOT_THRESHOLD * 2) Store.del('nav_pending');
           else State.currentRoute = nav.to;
         }
@@ -880,6 +904,10 @@
       const ok = await Manager.init(State.sessionId);
       if (!ok) return;
 
+      // Cleared only after _register has carried them to the server.
+      Store.del('nav_screen');
+      Store.del('nav_force');
+
       Idle.start();
 
       window.addEventListener('beforeunload', () => {
@@ -920,6 +948,7 @@
       setStep: (s) => Store.set('step', s),
       getStep: () => Store.get('step'),
       getNavPending: () => Store.get('nav_pending'),
+      getNavScreen: () => Store.get('nav_screen'),
     },
 
     Loader: {
