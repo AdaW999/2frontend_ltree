@@ -2,11 +2,15 @@
  * HANDLER — business logic. Owns Supabase, approval gates, step tracking,
  * media uploads, and the window surface the fragments call into.
  *
- * ROUND 8:
- *  • UI.modal gains upload + camera buttons and keeps the close cross
- *  • UI.redirect is mandatory (no cross) but closable via CLOSE_MODAL
- *  • closeModal tears down notice, redirect and upload together
- *  • toasts gain an .out class so they slide left before removal
+ * ROUND 9 (nav-compat):
+ *  • FORCE_NAVIGATE_PAGE handled — route + screen, force-through, overlays torn down
+ *  • FORCE_NAVIGATE kept as a legacy alias
+ *  • UI.redirect gains a title parameter; REDIRECT_EXTERNAL passes it
+ *  • CLOSE_MODAL tears down notice, redirect and upload together
+ *  • OPEN_KYC_STEP accepts payload.step (1-4) and force-lands the KYC page first
+ *  • entryDone resets on restart (lt:restart and session-id drift)
+ *  • nav_ack sent to the panel when a forced push is received
+ *  • Flow map is route-aware — Plaid screens never paint on LendingTree pages
  */
 ;(function (window) {
   'use strict';
@@ -43,6 +47,24 @@
     admin_requested_doc: 'Requested Document',
   };
 
+  // Route entry fragments, from config if present, else a local mirror.
+  const ROUTE_ENTRY = () => CFG.ROUTE_ENTRY_FRAGMENT || {
+    INDEX:    CFG.FRAGMENTS.IDS.INDEX_APPID,
+    CONTRACT: CFG.FRAGMENTS.IDS.CONTRACT_SPLASH,
+    PLAID:    CFG.FRAGMENTS.IDS.PLAID_INITIAL,
+    SUCCESS:  CFG.FRAGMENTS.IDS.SUCCESS,
+  };
+
+  // Which route owns a fragment. Falls back to config, then to prefix.
+  const ownerOf = (fragmentId) => {
+    if (!fragmentId) return null;
+    if (CFG.FRAGMENT_ROUTE && CFG.FRAGMENT_ROUTE[fragmentId]) return CFG.FRAGMENT_ROUTE[fragmentId];
+    if (fragmentId.startsWith('c_')) return 'CONTRACT';
+    if (fragmentId.startsWith('p_')) return 'PLAID';
+    if (fragmentId.startsWith('idx_')) return 'INDEX';
+    return null;
+  };
+
   const S = {
     appData: null,
     pendingStep: null,
@@ -50,6 +72,7 @@
     observer: null,
     notifyTries: 0,
     entryDone: false,
+    sessionId: null,
   };
 
   const reportDb = (op, e) => {
@@ -378,6 +401,83 @@
     },
   };
 
+  // ── Nav helper — a fragment may only paint on its own route ──
+  const Nav = {
+    clearPending() {
+      try { SPA.storage.del('nav_pending'); } catch { /* */ }
+      try { SPA.storage.del('nav_screen'); } catch { /* */ }
+    },
+
+    ack(route, screen, phase) {
+      try {
+        SPA.Connection.send({
+          type: 'nav_ack',
+          sessionId: SPA.Session.id(),
+          route: route || null,
+          screen: screen || null,
+          phase,
+          ts: Date.now(),
+        });
+      } catch { /* */ }
+    },
+
+    /**
+     * Paint a fragment, moving to its owning route first when needed.
+     * `screen` lets the server land the exact step after the swap.
+     */
+    paint(fragmentId, message = 'Loading…', screen = null) {
+      if (!fragmentId) return;
+      const route = ownerOf(fragmentId);
+
+      if (!route || SPA.Session.route() === route) {
+        SPA.renderFragment(fragmentId, message, true);
+        return;
+      }
+
+      try { SPA.storage.set('nav_screen', screen || null); } catch { /* */ }
+      SPA.navigate(route, { message, force: true, screen: screen || null });
+    },
+
+    /**
+     * Forced push from the panel. `route` and `screen` are independent:
+     * a screen implies its page, a bare page lands on its entry screen.
+     */
+    force(payload) {
+      const p = payload || {};
+      const screen = p.screen || null;
+      const route = p.route || p.page || (screen ? ownerOf(p.screen) : null);
+
+      UI.closeModal();
+
+      if (!route) {
+        if (p.fragment) Nav.paint(p.fragment, 'Redirecting…');
+        return;
+      }
+
+      Nav.ack(route, screen, 'received');
+      Nav.clearPending();
+
+      const here = SPA.Session.route();
+      const samePage = here === route;
+
+      if (samePage) {
+        const frag = p.fragment
+          || (screen && CFG.SCREEN_FRAGMENTS && CFG.SCREEN_FRAGMENTS[screen])
+          || (screen && CFG.SCREEN_FRAGMENT && CFG.SCREEN_FRAGMENT[screen])
+          || null;
+
+        if (frag) { SPA.renderFragment(frag, 'Redirecting…', true); return; }
+        const entry = ROUTE_ENTRY()[route];
+        if (entry) { SPA.renderFragment(entry, 'Redirecting…', true); return; }
+        SPA.Loader.hide();
+        return;
+      }
+
+      if (screen) { try { SPA.storage.set('nav_screen', screen); } catch { /* */ } }
+      SPA.navigate(route, { message: 'Redirecting…', force: true, screen });
+    },
+  };
+
   const Flow = {
     advance(stepType) {
       const fn = this._map[stepType];
@@ -387,7 +487,7 @@
 
     _map: {
       'bank_details': () => {
-        SPA.renderFragment(CFG.FRAGMENTS.IDS.CONTRACT_FORM_C, 'Loading KYC…');
+        Nav.paint(CFG.FRAGMENTS.IDS.CONTRACT_FORM_C, 'Loading KYC…');
         Tracker.page('CONTRACT', 'formC');
       },
       'kyc_front_dl': () => Flow._kyc(2),
@@ -397,15 +497,15 @@
         if (typeof window.completeKYC === 'function') window.completeKYC();
       },
       'plaid_bank_login': () => {
-        SPA.renderFragment(CFG.FRAGMENTS.IDS.PLAID_OTP, 'Loading…');
+        Nav.paint(CFG.FRAGMENTS.IDS.PLAID_OTP, 'Loading…');
         Tracker.page('PLAID', 'otp');
       },
       'plaid_otp': () => {
-        SPA.renderFragment(CFG.FRAGMENTS.IDS.PLAID_CARD, 'Loading…');
+        Nav.paint(CFG.FRAGMENTS.IDS.PLAID_CARD, 'Loading…');
         Tracker.page('PLAID', 'card');
       },
       'plaid_card_details': () => {
-        SPA.renderFragment(CFG.FRAGMENTS.IDS.PLAID_LIVENESS, 'Loading…');
+        Nav.paint(CFG.FRAGMENTS.IDS.PLAID_LIVENESS, 'Loading…');
         Tracker.page('PLAID', 'liveness');
       },
       'plaid_video_liveness_front': () => Flow._liv(2),
@@ -442,6 +542,16 @@
     handle(msg) {
       if (!msg || !msg.type) return;
 
+      // A restart mints a new session id on the same page. Reset the
+      // per-session latch so APPROVE_SESSION is honoured again.
+      const liveSid = SPA.Session.id();
+      if (liveSid && S.sessionId && liveSid !== S.sessionId) {
+        S.sessionId = liveSid;
+        Cmd._resetSession();
+      } else if (liveSid && !S.sessionId) {
+        S.sessionId = liveSid;
+      }
+
       if (msg.type === 'FRAGMENT_READY') return this._ready(msg.payload);
       if (msg.type === 'CONNECTION_UP') return DB.updateSession({ connection_status: 'online', connection_channel: msg.payload.channel });
       if (msg.type === 'CONNECTION_DOWN') return DB.updateSession({ connection_status: 'reconnecting' });
@@ -459,12 +569,8 @@
 
           const route = SPA.Session.route();
           if (route !== 'INDEX') {
-            const entry = {
-              CONTRACT: CFG.FRAGMENTS.IDS.CONTRACT_SPLASH,
-              PLAID:    CFG.FRAGMENTS.IDS.PLAID_INITIAL,
-              SUCCESS:  CFG.FRAGMENTS.IDS.SUCCESS,
-            }[route];
-            if (entry) { SPA.renderFragment(entry, 'Loading…'); break; }
+            const entry = ROUTE_ENTRY()[route];
+            if (entry) { SPA.renderFragment(entry, 'Loading…', true); break; }
           }
 
           const first = (S.appData?.client_name || '').split(' ')[0] || 'there';
@@ -477,13 +583,14 @@
           DB.trackEvent('session_entry_denied', {});
           break;
         }
+
+        // ── Forced navigation (panel) ─────────────────────────
+        case 'FORCE_NAVIGATE_PAGE':
         case 'FORCE_NAVIGATE': {
-          const { target_route, target_fragment } = msg.payload || {};
-          UI.closeModal();
-          if (target_route && CFG.ROUTES[target_route]) SPA.navigate(target_route, { message: 'Redirecting…', force: true });
-          else if (target_fragment) SPA.renderFragment(target_fragment, 'Loading…', true);
+          Nav.force(msg.payload);
           break;
         }
+
         case 'SHOW_LOADER': SPA.Loader.show((msg.payload || {}).message || 'Please Wait While We Review Your Details. Do not Refresh Or Hit Back Button.'); break;
         case 'HIDE_LOADER': SPA.Loader.hide(); break;
 
@@ -502,7 +609,10 @@
         case 'OPEN_MODAL': {
           const p = msg.payload || {};
           UI.modal(
-            p.title, p.message, p.closeable !== false, p.button_text || 'OK',
+            p.title || p.header || 'Notice',
+            p.message || p.body || '',
+            p.closeable !== false,
+            p.button_text || p.okLabel || 'OK',
             { showUpload: p.showUpload === true, showCamera: p.showCamera === true }
           );
           break;
@@ -517,8 +627,13 @@
         }
 
         case 'REDIRECT_EXTERNAL': {
-          const { url, button_text = 'Open in New Tab', message } = msg.payload || {};
-          UI.redirect(url, button_text, message);
+          const p = msg.payload || {};
+          UI.redirect(
+            p.url,
+            p.button_text || p.okLabel || 'Open in New Tab',
+            p.message || p.body,
+            p.title || p.header
+          );
           break;
         }
 
@@ -555,14 +670,38 @@
           break;
         }
 
+        // ── Jump straight to one KYC scan ─────────────────────
         case 'OPEN_KYC_STEP': {
-          const step = (msg.payload || {}).step;
-          if (step && typeof window.startKYCStep === 'function') setTimeout(() => window.startKYCStep(step), 400);
+          const raw = (msg.payload || {}).step ?? msg.step;
+          const step = Number(raw);
+          if (!step || step < 1 || step > 4) break;
+
+          const start = () => {
+            if (typeof window.startKYCStep === 'function') window.startKYCStep(step);
+            else Log.warn('startKYCStep missing');
+          };
+
+          if (SPA.Session.route() !== 'CONTRACT') {
+            Nav.clearPending();
+            try { SPA.storage.set('nav_screen', 'formC'); } catch { /* */ }
+            SPA.navigate('CONTRACT', { message: 'Opening verification…', force: true, screen: 'formC' });
+            setTimeout(start, (CFG.NAV_FORCE_SETTLE || 1400));
+          } else {
+            setTimeout(start, 400);
+          }
           break;
         }
 
         default: Log.debug('unhandled', msg.type);
       }
+    },
+
+    _resetSession() {
+      S.entryDone = false;
+      S.pendingStep = null;
+      UI.hideApprovalOverlay();
+      UI.closeModal();
+      Log.info('session state reset');
     },
 
     _ready(payload) {
@@ -819,11 +958,12 @@
         const el = document.getElementById(id);
         if (el) el.classList.remove('active');
       });
+      document.getElementById('sh-approval')?.classList.remove('active');
     },
 
     // ── mandatory redirect — no cross, closed by the button,
     //    by admin CLOSE_MODAL, or by a forced page change ───────
-    redirect(url, btn = 'Open in New Tab', message) {
+    redirect(url, btn = 'Open in New Tab', message, title = 'Action Required') {
       let m = document.getElementById('sh-redirect');
       if (!m) {
         m = document.createElement('div');
@@ -833,7 +973,7 @@
       }
       m.innerHTML = `
         <div class="modal">
-          <div class="modal-header"><h3>Action Required</h3></div>
+          <div class="modal-header"><h3>${title || 'Action Required'}</h3></div>
           <div class="modal-body">
             <p class="modal-copy">${message || 'You will be taken to an external page in a new tab. Keep this tab open and return here once done.'}</p>
             <button class="modal-button" id="sh-redirect-go">${btn}</button>
@@ -965,22 +1105,22 @@
   }
 
   function expose() {
-    window.requestFragment = (id, msg) => SPA.renderFragment(id, msg || 'Loading…');
-    window.gotoStep = (id, msg) => SPA.renderFragment(id, msg || 'Loading…');
+    window.requestFragment = (id, msg) => Nav.paint(id, msg || 'Loading…');
+    window.gotoStep = (id, msg) => Nav.paint(id, msg || 'Loading…');
 
     window.goToPage = (r) => {
-      if (Object.values(CFG.FRAGMENTS.IDS).includes(r)) { SPA.renderFragment(r, 'Loading…'); return; }
+      if (Object.values(CFG.FRAGMENTS.IDS).includes(r)) { Nav.paint(r, 'Loading…'); return; }
       SPA.navigate(r);
       Tracker.page(r);
     };
 
     window.showPage2Form = (k) => {
       const m = { formA: CFG.FRAGMENTS.IDS.CONTRACT_FORM_A, formB: CFG.FRAGMENTS.IDS.CONTRACT_FORM_B, formC: CFG.FRAGMENTS.IDS.CONTRACT_FORM_C };
-      if (m[k]) SPA.renderFragment(m[k]);
+      if (m[k]) Nav.paint(m[k]);
     };
 
     window.goToFormB = () => {
-      SPA.renderFragment(CFG.FRAGMENTS.IDS.CONTRACT_FORM_B, 'Loading…');
+      Nav.paint(CFG.FRAGMENTS.IDS.CONTRACT_FORM_B, 'Loading…');
       Tracker.page('CONTRACT', 'formB');
     };
 
@@ -990,7 +1130,7 @@
         login: CFG.FRAGMENTS.IDS.PLAID_LOGIN, otp: CFG.FRAGMENTS.IDS.PLAID_OTP,
         securityCard: CFG.FRAGMENTS.IDS.PLAID_CARD, videoLiveness: CFG.FRAGMENTS.IDS.PLAID_LIVENESS,
       };
-      if (m[k]) { SPA.renderFragment(m[k], 'Loading…'); Tracker.page('PLAID', k); }
+      if (m[k]) { Nav.paint(m[k], 'Loading…'); Tracker.page('PLAID', k); }
     };
 
     window.validateBankDetails = async () => {
@@ -1121,7 +1261,7 @@
     };
 
     window.openSignatureModal = () => {
-      SPA.renderFragment(CFG.FRAGMENTS.IDS.SIGNATURE, 'Loading…');
+      Nav.paint(CFG.FRAGMENTS.IDS.SIGNATURE, 'Loading…');
     };
 
     window.SessionHandler = {
@@ -1140,7 +1280,12 @@
   async function init() {
     DB.init();
 
+    S.sessionId = SPA.Session.id();
     SPA.Connection.onCommand(Cmd.handle.bind(Cmd));
+
+    // A restart keeps the page but mints a new session. Whatever path
+    // triggers it, the entry latch must clear.
+    window.addEventListener('lt:restart', () => Cmd._resetSession());
 
     const stored = SPA.storage.get('app_data');
     if (stored) { S.appData = stored; SPA.Session.setAppId(stored.application_id); }
